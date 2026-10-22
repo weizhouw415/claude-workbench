@@ -6,14 +6,14 @@
 
 ## 启动桌面版
 
-需要 macOS 13+、Node.js 20+、已安装并完成登录的 Claude Code。当前目录已构建好 `build/Claude Workbench.app`，可以直接双击，或双击 `启动 Claude Workbench.command`。首次自行构建需要 Xcode 命令行工具：
+需要 macOS 13+、Node.js 20+、已安装并完成登录的 Claude Code。安装后的应用位于 `/Applications/Claude Workbench.app`，也可以双击 `启动 Claude Workbench.command` 打开它。首次从源码构建需要 Xcode 命令行工具：
 
 ```bash
 ./desktop/build.sh
 open "build/Claude Workbench.app"
 ```
 
-桌面应用启动时会在本机随机端口运行内置后端，并在应用窗口中打开工作台。添加本地项目时可以使用原生文件夹选择器；macOS 的“文件 → 新建窗口”可以再打开一个窗口。应用退出时会停止后端及其 Claude Code 子进程。
+桌面应用启动时会在本机随机端口运行内置后端，并在应用窗口中打开工作台。添加本地项目时可以使用原生文件夹选择器；macOS 的“文件 → 新建窗口”可以再打开一个窗口。应用退出时会停止后端及其 Claude Code 子进程。运行构建脚本会在项目的 `build/` 中生成一个开发副本。
 
 桌面版数据保存在 `~/Library/Application Support/Claude Workbench/state.json`。如需网页版，可双击 `启动网页版.command` 或运行 `npm start`，再打开 <http://127.0.0.1:8787>；网页版数据保存在本项目的 `data/state.json`，与桌面版分开。
 
