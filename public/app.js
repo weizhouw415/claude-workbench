@@ -28,16 +28,55 @@ function toast(message, error = false) {
   clearTimeout(toastTimer); toastTimer = setTimeout(() => el.classList.remove('show'), 3600);
 }
 function short(value, max = 48) { value = String(value || ''); return value.length > max ? value.slice(0,max-1) + '…' : value; }
+function splitMarkdownTableRow(line) {
+  let value = line.trim();
+  if (value.startsWith('|')) value = value.slice(1);
+  if (value.endsWith('|')) value = value.slice(0, -1);
+  const cells = [];
+  let cell = '', inCode = false;
+  for (let i = 0; i < value.length; i++) {
+    const char = value[i];
+    if (char === '\\' && value[i + 1] === '|') { cell += '|'; i++; continue; }
+    if (char === '`') inCode = !inCode;
+    if (char === '|' && !inCode) { cells.push(cell.trim()); cell = ''; }
+    else cell += char;
+  }
+  cells.push(cell.trim());
+  return cells;
+}
 function formatMarkdown(source) {
-  const code = [];
+  const code = [], tables = [];
   let text = String(source || '').replace(/```([^\n`]*)\n([\s\S]*?)```/g, (_,lang,body) => {
     code.push(`<pre><code>${esc(body)}</code></pre>`); return `@@CODE${code.length-1}@@`;
   });
-  text = esc(text).replace(/`([^`\n]+)`/g, '<code>$1</code>');
+  const lines = text.split('\n');
+  const renderCell = cell => esc(cell).replace(/`([^`\n]+)`/g, '<code>$1</code>').replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+  for (let i = 0; i < lines.length - 1;) {
+    const header = splitMarkdownTableRow(lines[i]);
+    const separators = splitMarkdownTableRow(lines[i + 1]);
+    const isTable = lines[i].includes('|') && lines[i + 1].includes('|') &&
+      header.length > 1 && separators.length === header.length && separators.every(cell => /^:?-{3,}:?$/.test(cell));
+    if (!isTable) { i++; continue; }
+
+    const alignments = separators.map(cell => cell.startsWith(':') && cell.endsWith(':') ? 'center' : cell.endsWith(':') ? 'right' : 'left');
+    const rows = [];
+    let end = i + 2;
+    while (end < lines.length && lines[end].trim() && lines[end].includes('|')) {
+      rows.push(splitMarkdownTableRow(lines[end]));
+      end++;
+    }
+    const heading = header.map((cell, index) => `<th style="text-align:${alignments[index]}">${renderCell(cell)}</th>`).join('');
+    const body = rows.map(row => `<tr>${header.map((_, index) => `<td style="text-align:${alignments[index]}">${renderCell(row[index] || '')}</td>`).join('')}</tr>`).join('');
+    const tableIndex = tables.push(`<div class="markdown-table-wrap"><table><thead><tr>${heading}</tr></thead><tbody>${body}</tbody></table></div>`) - 1;
+    lines.splice(i, end - i, `\n\n@@TABLE${tableIndex}@@\n\n`);
+    i++;
+  }
+  text = esc(lines.join('\n')).replace(/`([^`\n]+)`/g, '<code>$1</code>');
   text = text.replace(/^### (.*)$/gm,'<h3>$1</h3>').replace(/^## (.*)$/gm,'<h2>$1</h2>').replace(/^# (.*)$/gm,'<h1>$1</h1>');
   text = text.replace(/\*\*([^*]+)\*\*/g,'<strong>$1</strong>');
   text = text.replace(/^[-*] (.*)$/gm,'<div>• &nbsp;$1</div>');
-  text = text.split(/\n{2,}/).map(part => /^<(?:h\d|pre|div)/.test(part) || /^@@CODE/.test(part) ? part : `<p>${part.replace(/\n/g,'<br>')}</p>`).join('');
+  text = text.split(/\n{2,}/).map(part => /^<(?:h\d|pre|div)/.test(part) || /^@@(?:CODE|TABLE)/.test(part) ? part : `<p>${part.replace(/\n/g,'<br>')}</p>`).join('');
+  text = text.replace(/@@TABLE(\d+)@@/g, (_,i) => tables[Number(i)]);
   return text.replace(/@@CODE(\d+)@@/g, (_,i) => code[Number(i)]);
 }
 function renderSidebar() {
