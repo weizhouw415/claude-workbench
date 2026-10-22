@@ -7,7 +7,7 @@ let rightOpen = localStorage.getItem('cw-panel') === 'open' || (localStorage.get
 let mobileSidebarOpen = false;
 let modal = null, modalTab = 'providers', editProvider = null, editHost = false, projectKind = 'local';
 let projectDraft = { name: '', path: '', hostId: '' };
-let context = {}, draft = '', toastTimer;
+let context = {}, modelCatalog = {}, draft = '', toastTimer;
 let panelTab = 'files', preview = null, diffCache = {};
 
 const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' }[c]));
@@ -117,7 +117,12 @@ function renderComposer(project, thread) {
   const isRemote = project.kind === 'ssh';
   const providerId = thread.providerId || data.selectedProviderId || '';
   const providerOptions = data.providers.map(p => `<option value="${attr(p.id)}" ${p.id === providerId ? 'selected' : ''}>${esc(p.name)}</option>`).join('');
-  return `<div class="composer-wrap"><div class="composer"><textarea id="prompt" placeholder="向 Claude Code 描述任务…" ${thread.status === 'running' ? 'disabled' : ''}>${esc(draft)}</textarea><div class="composer-bottom"><div class="composer-controls">${isRemote ? `<span class="select-quiet">⌁ 远端配置</span>` : `<select id="provider-select" class="select-quiet" title="供应商"><option value="" ${!providerId ? 'selected' : ''}>默认供应商</option>${providerOptions}</select>`}<select id="model-select" class="select-quiet" title="模型"><option value="" ${!thread.model ? 'selected' : ''}>默认模型</option>${['sonnet','opus','haiku'].map(m => `<option value="${m}" ${thread.model === m ? 'selected' : ''}>${m}</option>`).join('')}${thread.model && !['sonnet','opus','haiku'].includes(thread.model) ? `<option selected value="${attr(thread.model)}">${esc(thread.model)}</option>` : ''}</select><select id="mode-select" class="select-quiet" title="权限模式">${[['auto','自动'],['plan','计划'],['acceptEdits','接受编辑'],['dontAsk','只读']].map(([value,label]) => `<option value="${value}" ${thread.permissionMode === value ? 'selected' : ''}>${label}</option>`).join('')}</select></div><button class="send-btn ${thread.status === 'running' ? 'stop' : ''}" data-action="${thread.status === 'running' ? 'stop' : 'send'}" title="${thread.status === 'running' ? '停止' : '发送'}">${thread.status === 'running' ? '■' : '↑'}</button></div></div><div class="composer-note">${isRemote ? '远端 Claude Code 使用远程主机上的认证与供应商配置' : '通过本机 Claude Code CLI 运行 · Enter 发送，Shift+Enter 换行'}</div></div>`;
+  const provider = data.providers.find(p => p.id === providerId);
+  const configured = isRemote ? modelCatalog[project.id] : provider ? [provider.model, provider.haikuModel, provider.sonnetModel, provider.opusModel] : modelCatalog[project.id];
+  const models = [...new Set((configured || []).filter(Boolean))];
+  if (thread.model && !models.includes(thread.model)) models.unshift(thread.model);
+  const modelOptions = models.map(model => `<option value="${attr(model)}" ${thread.model === model ? 'selected' : ''}>${esc(model)}</option>`).join('');
+  return `<div class="composer-wrap"><div class="composer"><textarea id="prompt" placeholder="向 Claude Code 描述任务…" ${thread.status === 'running' ? 'disabled' : ''}>${esc(draft)}</textarea><div class="composer-bottom"><div class="composer-controls">${isRemote ? `<span class="select-quiet">⌁ 远端配置</span>` : `<select id="provider-select" class="select-quiet" title="供应商"><option value="" ${!providerId ? 'selected' : ''}>默认供应商</option>${providerOptions}</select>`}<select id="model-select" class="select-quiet model-select" title="模型"><option value="" ${!thread.model ? 'selected' : ''}>默认模型</option>${modelOptions}</select><select id="mode-select" class="select-quiet" title="权限模式">${[['auto','自动'],['plan','计划'],['acceptEdits','接受编辑'],['dontAsk','只读']].map(([value,label]) => `<option value="${value}" ${thread.permissionMode === value ? 'selected' : ''}>${label}</option>`).join('')}</select></div><button class="send-btn ${thread.status === 'running' ? 'stop' : ''}" data-action="${thread.status === 'running' ? 'stop' : 'send'}" title="${thread.status === 'running' ? '停止' : '发送'}">${thread.status === 'running' ? '■' : '↑'}</button></div></div><div class="composer-note">${isRemote ? '远端 Claude Code 使用远程主机上的认证与供应商配置' : '通过本机 Claude Code CLI 运行 · Enter 发送，Shift+Enter 换行'}</div></div>`;
 }
 function render() {
   const project = activeProject(), thread = activeThread();
@@ -145,6 +150,11 @@ async function loadContext() {
   catch (e) { context[id] = { error: e.message }; }
   if (projectId === id) render();
 }
+async function loadModels(id) {
+  try { const result = await api(`/api/projects/${id}/models`); modelCatalog[id] = result.models || []; }
+  catch { modelCatalog[id] = []; }
+  if (projectId === id) render();
+}
 async function loadDiff() {
   const project = activeProject(); if (!project) return;
   const id=project.id; diffCache[id]=undefined; render();
@@ -164,7 +174,7 @@ async function selectProject(id) {
   const first = projectThreads(id)[0];
   if (first) { threadId = first.id; localStorage.setItem('cw-thread',threadId); }
   else { const thread = await api('/api/threads','POST',{ projectId:id }); if(!data.threads.some(t=>t.id===thread.id))data.threads.push(thread); threadId = thread.id; localStorage.setItem('cw-thread',threadId); }
-  draft = ''; render(); loadContext();
+  draft = ''; render(); loadContext(); loadModels(id);
 }
 async function newThread() {
   if (!activeProject()) { modal = 'project'; renderModal(); return; }
@@ -291,7 +301,7 @@ document.addEventListener('change', async event => {
     if (['provider-select','model-select','mode-select'].includes(event.target.id)) {
       const key={ 'provider-select':'providerId','model-select':'model','mode-select':'permissionMode' }[event.target.id];
       const value=event.target.value; const updated=await api(`/api/threads/${threadId}`,'PATCH',{[key]:value});
-      data.threads=data.threads.map(t=>t.id===threadId?updated:t);toast('会话设置已更新');
+      data.threads=data.threads.map(t=>t.id===threadId?updated:t); if(event.target.id==='provider-select')render(); toast('会话设置已更新');
     }
   }catch(e){toast(e.message,true);}
 });
@@ -321,7 +331,7 @@ async function bootstrap() {
     if(!data.threads.some(t=>t.id===threadId&&t.projectId===projectId)) threadId=projectId?projectThreads(projectId)[0]?.id||null:null;
     render();
     if(projectId && !threadId) await selectProject(projectId);
-    else if(projectId) loadContext();
+    else if(projectId) { loadContext(); loadModels(projectId); }
     const events=new EventSource('/api/events');
     events.onmessage=event=>{
       const packet=JSON.parse(event.data);

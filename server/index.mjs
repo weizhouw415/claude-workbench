@@ -153,6 +153,36 @@ async function projectContext(project) {
   return { branch: branch.trim(), files: listing.split('\n').filter(Boolean).map(name => ({ name: name.replace(/^\.\//, ''), dir: false })) };
 }
 
+function modelNamesFromSettings(settings) {
+  const env = settings?.env || {};
+  return [settings?.model, env.ANTHROPIC_MODEL, env.ANTHROPIC_DEFAULT_HAIKU_MODEL,
+    env.ANTHROPIC_DEFAULT_SONNET_MODEL, env.ANTHROPIC_DEFAULT_OPUS_MODEL,
+    env.ANTHROPIC_SMALL_FAST_MODEL].filter(value => typeof value === 'string' && value.trim());
+}
+
+async function projectModels(project) {
+  if (project.kind === 'local') {
+    const models = [...modelNamesFromSettings({ env: process.env })];
+    const files = [path.join(os.homedir(), '.claude', 'settings.json'),
+      path.join(project.path, '.claude', 'settings.json'), path.join(project.path, '.claude', 'settings.local.json')];
+    for (const file of files) {
+      try { models.push(...modelNamesFromSettings(JSON.parse(await fsp.readFile(file, 'utf8')))); } catch {}
+    }
+    return { models: [...new Set(models)] };
+  }
+  const host = state.hosts.find(h => h.id === project.hostId);
+  if (!host) throw new Error('SSH 主机不存在');
+  const { destination, port } = sshTarget(host);
+  // Emit only model-related values. Remote settings may also contain credentials, which must never leave the host.
+  const script = `const fs=require('fs');const path=require('path');const keys=['ANTHROPIC_MODEL','ANTHROPIC_DEFAULT_HAIKU_MODEL','ANTHROPIC_DEFAULT_SONNET_MODEL','ANTHROPIC_DEFAULT_OPUS_MODEL','ANTHROPIC_SMALL_FAST_MODEL'];let out=keys.map(k=>process.env[k]||'');for(const f of [path.join(process.env.HOME||'','.claude/settings.json'),'.claude/settings.json','.claude/settings.local.json']){try{const x=JSON.parse(fs.readFileSync(f,'utf8'));if(typeof x.model==='string')out.push(x.model);for(const k of keys)if(typeof x.env?.[k]==='string')out.push(x.env[k])}catch{}}console.log(JSON.stringify([...new Set(out.filter(Boolean))]))`;
+  const cmd = `cd ${shellQuote(project.path)} && node -e ${shellQuote(script)}`;
+  const args = ['-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8', '-p', String(port)];
+  if (host.identityFile) args.push('-i', host.identityFile);
+  args.push(destination, cmd);
+  const { stdout } = await execFileAsync('ssh', args, { timeout: 12000, maxBuffer: 65536 });
+  try { return { models: JSON.parse(stdout.trim()) }; } catch { return { models: [] }; }
+}
+
 async function readProjectFile(project, name) {
   if (!name || name.includes('\0')) throw new Error('文件名无效');
   if (project.kind === 'local') {
@@ -221,6 +251,8 @@ const server = http.createServer(async (req, res) => {
     }
     match = url.pathname.match(/^\/api\/projects\/([^/]+)\/context$/);
     if (match && req.method === 'GET') return json(res, 200, await projectContext(projectById(match[1])));
+    match = url.pathname.match(/^\/api\/projects\/([^/]+)\/models$/);
+    if (match && req.method === 'GET') return json(res, 200, await projectModels(projectById(match[1])));
     match = url.pathname.match(/^\/api\/projects\/([^/]+)\/file$/);
     if (match && req.method === 'GET') return json(res, 200, { content: await readProjectFile(projectById(match[1]), url.searchParams.get('name')) });
     match = url.pathname.match(/^\/api\/projects\/([^/]+)\/diff$/);
