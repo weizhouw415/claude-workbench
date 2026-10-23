@@ -30,6 +30,11 @@ process.stdin.on('end', () => {
   const fakeSsh = `#!/usr/bin/env node
 const args=process.argv.slice(2); const command=args.at(-1);
 if(command==='claude --version') { console.log('remote-claude 1.0'); process.exit(0); }
+if(command.startsWith('node -e "')) {
+  const {spawnSync}=require('node:child_process');
+  const result=spawnSync(process.execPath,['-e',command.slice('node -e "'.length,-1)],{encoding:'utf8'});
+  process.stdout.write(result.stdout||'');process.stderr.write(result.stderr||'');process.exit(result.status??1);
+}
 let input='';process.stdin.on('data',chunk=>input+=chunk);
 process.stdin.on('end',()=>{
   const session=command.match(/--session-id '([^']+)'/)?.[1];
@@ -47,10 +52,11 @@ process.stdin.on('end',()=>{
   });
   t.after(async () => { server.kill('SIGTERM'); await Promise.race([once(server,'exit'),new Promise(r=>setTimeout(r,1000))]); await fs.rm(temp,{recursive:true,force:true}); });
   let output = '';
+  server.stderr.on('data',chunk=>{output+=chunk;});
   const base = await new Promise((resolve,reject) => {
     const timer=setTimeout(()=>reject(new Error(`server did not start: ${output}`)),5000);
     server.stdout.on('data',chunk=>{ output+=chunk; const match=output.match(/http:\/\/127\.0\.0\.1:(\d+)/); if(match){clearTimeout(timer);resolve(match[0]);} });
-    server.on('exit',code=>{clearTimeout(timer);reject(new Error(`server exited ${code}`));});
+    server.on('exit',code=>{clearTimeout(timer);reject(new Error(`server exited ${code}: ${output}`));});
   });
   async function request(route,method='GET',body) {
     const response=await fetch(base+route,{method,headers:body?{'Content-Type':'application/json'}:{},body:body?JSON.stringify(body):undefined});
@@ -82,6 +88,26 @@ process.stdin.on('end',()=>{
   assert.equal(visible.providers[0].name,'Test Provider');
   assert.equal(JSON.stringify(visible).includes('fake-secret'),false);
   const host=await request('/api/hosts','POST',{name:'Test SSH',hostname:'example.test',port:22});
+  const folderName="远程 项目 a'b";
+  await fs.mkdir(path.join(projectA,folderName));
+  await fs.writeFile(path.join(projectA,'readme.txt'),'file content');
+  const listing=await request(`/api/hosts/${host.id}/directories?path=${encodeURIComponent(projectA)}`);
+  assert.equal(listing.path,await fs.realpath(projectA));
+  assert.equal(listing.folders[0].name,folderName);
+  const nested=await request(`/api/hosts/${host.id}/directories?path=${encodeURIComponent(listing.folders[0].path)}`);
+  assert.deepEqual(nested.folders,[]);
+  const invalid=await fetch(base+`/api/hosts/${host.id}/directories?path=relative`);
+  assert.equal(invalid.status,400);
+  assert.match((await invalid.json()).error,/绝对路径/);
+  const passwordHost=await request('/api/hosts','POST',{name:'Password',hostname:'password.test',user:'dev',password:'ssh-secret'});
+  assert.equal(passwordHost.hasPassword,true);
+  assert.equal(JSON.stringify(await request('/api/bootstrap')).includes('ssh-secret'),false);
+  const cleared=await request(`/api/hosts/${passwordHost.id}`,'PATCH',{...passwordHost,clearPassword:true});
+  assert.equal(cleared.hasPassword,false);
+  assert.equal(cleared.authType,'key');
+  const windows=await request('/api/projects','POST',{kind:'ssh',path:'C:\\Users\\dev\\项目',hostId:host.id});
+  assert.equal(windows.name,'项目');
+  await request(`/api/projects/${windows.id}`,'DELETE');
   const tested=await request(`/api/hosts/${host.id}/test`,'POST');
   assert.equal(tested.version,'remote-claude 1.0');
   const remote=await request('/api/projects','POST',{kind:'ssh',name:'Remote',path:'/home/dev/project',hostId:host.id});

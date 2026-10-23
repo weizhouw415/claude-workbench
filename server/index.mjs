@@ -6,7 +6,8 @@ import os from 'node:os';
 import { spawn, execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
-import { claudeInvocation, ingestClaudeEvent, safeProvider, shellQuote, sshTarget } from './core.mjs';
+import { claudeInvocation, ingestClaudeEvent, safeHost, safeProvider, sshInvocation, sshTarget } from './core.mjs';
+import { isRemoteAbsolutePath, remoteDirectoryCommand, remoteNodeCommand, remotePathName } from './remote.mjs';
 
 const execFileAsync = promisify(execFile);
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
@@ -15,8 +16,12 @@ const dataDir = process.env.CLAUDE_WORKBENCH_DATA_DIR || path.join(root, 'data')
 const stateFile = path.join(dataDir, 'state.json');
 const port = Number(process.env.PORT || 8787);
 await fsp.mkdir(dataDir, { recursive: true, mode: 0o700 });
+await fsp.chmod(dataDir, 0o700);
+const sshAskpassPath = path.join(dataDir, '.ssh-askpass');
+await fsp.writeFile(sshAskpassPath, '#!/bin/sh\nprintf \'%s\\n\' "$CLAUDE_WORKBENCH_SSH_PASSWORD"\n', { mode: 0o700 });
+await fsp.chmod(sshAskpassPath, 0o700);
 let state;
-try { state = JSON.parse(await fsp.readFile(stateFile, 'utf8')); }
+try { state = JSON.parse(await fsp.readFile(stateFile, 'utf8')); await fsp.chmod(stateFile, 0o600); }
 catch { state = { projects: [], threads: [], providers: [], hosts: [], selectedProviderId: null }; }
 state.projects ||= []; state.threads ||= []; state.providers ||= []; state.hosts ||= [];
 const clients = new Set();
@@ -25,10 +30,16 @@ const runs = new Map();
 function save() {
   const tmp = `${stateFile}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(state, null, 2), { mode: 0o600 });
+  fs.chmodSync(tmp, 0o600);
   fs.renameSync(tmp, stateFile);
 }
 function publicState() {
-  return { projects: state.projects, threads: state.threads, providers: state.providers.map(safeProvider), hosts: state.hosts, selectedProviderId: state.selectedProviderId };
+  return { projects: state.projects, threads: state.threads, providers: state.providers.map(safeProvider), hosts: state.hosts.map(safeHost), selectedProviderId: state.selectedProviderId };
+}
+function sshOptions(host, command) { return sshInvocation(host, command, sshAskpassPath); }
+function runSsh(host, command, options = {}) {
+  const invocation = sshOptions(host, command);
+  return execFileAsync(invocation.command, invocation.args, { ...options, cwd: invocation.cwd, env: invocation.env });
 }
 function broadcast(type, value) {
   const data = `data: ${JSON.stringify({ type, value })}\n\n`;
@@ -96,7 +107,7 @@ function startRun(thread, prompt) {
   const project = projectById(thread.projectId);
   const host = project.hostId ? state.hosts.find(h => h.id === project.hostId) : null;
   const provider = project.kind === 'local' ? state.providers.find(p => p.id === (thread.providerId || state.selectedProviderId)) : null;
-  const invocation = claudeInvocation(project, host, thread, provider, prompt);
+  const invocation = claudeInvocation(project, host, thread, provider, prompt, sshAskpassPath);
   const reply = { id: crypto.randomUUID(), role: 'assistant', content: '', activities: [], status: 'running', createdAt: Date.now() };
   thread.turns.push(reply); thread.status = 'running'; updateThread(thread);
   const child = spawn(invocation.command, invocation.args, {
@@ -143,14 +154,16 @@ async function projectContext(project) {
   }
   const host = state.hosts.find(h => h.id === project.hostId);
   if (!host) throw new Error('SSH 主机不存在');
-  const { destination, port } = sshTarget(host);
-  const cmd = `cd ${shellQuote(project.path)} && { git branch --show-current 2>/dev/null || true; printf '\\n__FILES__\\n'; find . -maxdepth 1 -mindepth 1 ! -name '.*' ! -name node_modules -print | head -100; }`;
-  const args = ['-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8', '-p', String(port)];
-  if (host.identityFile) args.push('-i', host.identityFile);
-  args.push(destination, cmd);
-  const { stdout } = await execFileAsync('ssh', args, { timeout: 12000 });
-  const [branch = '', listing = ''] = stdout.split('__FILES__');
-  return { branch: branch.trim(), files: listing.split('\n').filter(Boolean).map(name => ({ name: name.replace(/^\.\//, ''), dir: false })) };
+  const cmd = remoteNodeCommand(({ projectPath }) => {
+    const fs = require('node:fs');
+    const { execFileSync } = require('node:child_process');
+    const files = fs.readdirSync(projectPath, { withFileTypes: true }).filter(e => !e.name.startsWith('.') && e.name !== 'node_modules').slice(0, 100).map(e => ({ name: e.name, dir: e.isDirectory() }));
+    let branch = '';
+    try { branch = execFileSync('git', ['branch', '--show-current'], { cwd: projectPath, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim(); } catch {}
+    console.log(JSON.stringify({ files, branch }));
+  }, { projectPath: project.path });
+  const { stdout } = await runSsh(host, cmd, { timeout: 12000, maxBuffer: 256 * 1024 });
+  return JSON.parse(stdout.trim());
 }
 
 function modelNamesFromSettings(settings) {
@@ -172,14 +185,21 @@ async function projectModels(project) {
   }
   const host = state.hosts.find(h => h.id === project.hostId);
   if (!host) throw new Error('SSH 主机不存在');
-  const { destination, port } = sshTarget(host);
   // Emit only model-related values. Remote settings may also contain credentials, which must never leave the host.
-  const script = `const fs=require('fs');const path=require('path');const keys=['ANTHROPIC_MODEL','ANTHROPIC_DEFAULT_HAIKU_MODEL','ANTHROPIC_DEFAULT_SONNET_MODEL','ANTHROPIC_DEFAULT_OPUS_MODEL','ANTHROPIC_SMALL_FAST_MODEL'];let out=keys.map(k=>process.env[k]||'');for(const f of [path.join(process.env.HOME||'','.claude/settings.json'),'.claude/settings.json','.claude/settings.local.json']){try{const x=JSON.parse(fs.readFileSync(f,'utf8'));if(typeof x.model==='string')out.push(x.model);for(const k of keys)if(typeof x.env?.[k]==='string')out.push(x.env[k])}catch{}}console.log(JSON.stringify([...new Set(out.filter(Boolean))]))`;
-  const cmd = `cd ${shellQuote(project.path)} && node -e ${shellQuote(script)}`;
-  const args = ['-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8', '-p', String(port)];
-  if (host.identityFile) args.push('-i', host.identityFile);
-  args.push(destination, cmd);
-  const { stdout } = await execFileAsync('ssh', args, { timeout: 12000, maxBuffer: 65536 });
+  const cmd = remoteNodeCommand(({ projectPath }) => {
+    const fs = require('node:fs'), path = require('node:path'), os = require('node:os');
+    const keys = ['ANTHROPIC_MODEL', 'ANTHROPIC_DEFAULT_HAIKU_MODEL', 'ANTHROPIC_DEFAULT_SONNET_MODEL', 'ANTHROPIC_DEFAULT_OPUS_MODEL', 'ANTHROPIC_SMALL_FAST_MODEL'];
+    const models = keys.map(key => process.env[key] || '');
+    for (const file of [path.join(os.homedir(), '.claude/settings.json'), path.join(projectPath, '.claude/settings.json'), path.join(projectPath, '.claude/settings.local.json')]) {
+      try {
+        const settings = JSON.parse(fs.readFileSync(file, 'utf8'));
+        if (typeof settings.model === 'string') models.push(settings.model);
+        for (const key of keys) if (typeof settings.env?.[key] === 'string') models.push(settings.env[key]);
+      } catch {}
+    }
+    console.log(JSON.stringify([...new Set(models.filter(Boolean))]));
+  }, { projectPath: project.path });
+  const { stdout } = await runSsh(host, cmd, { timeout: 12000, maxBuffer: 65536 });
   try { return { models: JSON.parse(stdout.trim()) }; } catch { return { models: [] }; }
 }
 
@@ -193,27 +213,31 @@ async function readProjectFile(project, name) {
     if (!stat.isFile() || stat.size > 256 * 1024) throw new Error('仅支持预览 256 KB 以下的文件');
     return (await fsp.readFile(filePath, 'utf8')).slice(0, 256 * 1024);
   }
-  if (name.includes('/') || name === '.' || name === '..') throw new Error('远程预览仅支持顶层文件');
+  if (name.includes('/') || name.includes('\\') || name === '.' || name === '..') throw new Error('远程预览仅支持顶层文件');
   const host = state.hosts.find(h => h.id === project.hostId);
   if (!host) throw new Error('SSH 主机不存在');
-  const { destination, port } = sshTarget(host);
-  const args = ['-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8', '-p', String(port)];
-  if (host.identityFile) args.push('-i', host.identityFile);
-  args.push(destination, `cd ${shellQuote(project.path)} && head -c 262144 ${shellQuote('./' + name)}`);
-  return (await execFileAsync('ssh', args, { timeout: 15000, maxBuffer: 300000 })).stdout;
+  const cmd = remoteNodeCommand(({ projectPath, name }) => {
+    const fs = require('node:fs'), path = require('node:path');
+    const file = path.join(projectPath, name);
+    if (!fs.statSync(file).isFile()) throw new Error('所选路径不是文件');
+    const fd = fs.openSync(file, 'r');
+    try { const buffer = Buffer.alloc(262144); process.stdout.write(buffer.subarray(0, fs.readSync(fd, buffer, 0, buffer.length, 0))); }
+    finally { fs.closeSync(fd); }
+  }, { projectPath: project.path, name });
+  return (await runSsh(host, cmd, { timeout: 15000, maxBuffer: 300000 })).stdout;
 }
 
 async function projectDiff(project) {
   if (project.kind === 'local') {
-    return (await execFileAsync('git', ['diff', '--no-ext-diff', '--', '.'], { cwd: project.path, timeout: 10000, maxBuffer: 512 * 1024 })).stdout;
+    return (await execFileAsync('git', ['diff', '--no-color', '--no-ext-diff', '--src-prefix=a/', '--dst-prefix=b/', '--', '.'], { cwd: project.path, timeout: 10000, maxBuffer: 512 * 1024 })).stdout;
   }
   const host = state.hosts.find(h => h.id === project.hostId);
   if (!host) throw new Error('SSH 主机不存在');
-  const { destination, port } = sshTarget(host);
-  const args = ['-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8', '-p', String(port)];
-  if (host.identityFile) args.push('-i', host.identityFile);
-  args.push(destination, `cd ${shellQuote(project.path)} && git diff --no-ext-diff -- .`);
-  return (await execFileAsync('ssh', args, { timeout: 15000, maxBuffer: 512 * 1024 })).stdout;
+  const cmd = remoteNodeCommand(({ projectPath }) => {
+    const { execFileSync } = require('node:child_process');
+    process.stdout.write(execFileSync('git', ['diff', '--no-color', '--no-ext-diff', '--src-prefix=a/', '--dst-prefix=b/', '--', '.'], { cwd: projectPath, maxBuffer: 512 * 1024 }));
+  }, { projectPath: project.path });
+  return (await runSsh(host, cmd, { timeout: 15000, maxBuffer: 512 * 1024 })).stdout;
 }
 
 const server = http.createServer(async (req, res) => {
@@ -236,10 +260,10 @@ const server = http.createServer(async (req, res) => {
       const body = await bodyOf(req);
       const kind = body.kind === 'ssh' ? 'ssh' : 'local';
       const projectPath = need(body, 'path', 2000);
-      if (!path.isAbsolute(projectPath)) throw new Error('项目路径必须是绝对路径');
+      if (!(kind === 'ssh' ? isRemoteAbsolutePath(projectPath) : path.isAbsolute(projectPath))) throw new Error('项目路径必须是绝对路径');
       if (kind === 'local' && !(await fsp.stat(projectPath)).isDirectory()) throw new Error('本地路径不是文件夹');
       if (kind === 'ssh' && !state.hosts.some(h => h.id === body.hostId)) throw new Error('请选择 SSH 主机');
-      const project = { id: crypto.randomUUID(), name: String(body.name || path.basename(projectPath)).trim().slice(0, 100), kind, path: projectPath, hostId: kind === 'ssh' ? body.hostId : null, createdAt: Date.now() };
+      const project = { id: crypto.randomUUID(), name: String(body.name || (kind === 'ssh' ? remotePathName(projectPath) : path.basename(projectPath)) || projectPath).trim().slice(0, 100), kind, path: projectPath, hostId: kind === 'ssh' ? body.hostId : null, createdAt: Date.now() };
       state.projects.push(project); save(); broadcast('state', publicState()); return json(res, 201, project);
     }
     let match = url.pathname.match(/^\/api\/projects\/([^/]+)$/);
@@ -290,12 +314,51 @@ const server = http.createServer(async (req, res) => {
       if (child) { const last = thread.turns.at(-1); if (last?.role === 'assistant') last.status = 'cancelled'; child.kill('SIGINT'); setTimeout(() => { if (runs.has(thread.id)) child.kill('SIGTERM'); }, 1500); }
       return json(res, 200, { ok: true });
     }
+    match = url.pathname.match(/^\/api\/hosts\/([^/]+)\/directories$/);
+    if (match && req.method === 'GET') {
+      const host = state.hosts.find(h => h.id === match[1]); if (!host) throw new Error('SSH 主机不存在');
+      const requestedPath = url.searchParams.get('path') || '';
+      if (requestedPath.length > 2000 || requestedPath.includes('\0')) throw new Error('远程文件夹路径无效');
+      try {
+        const { stdout } = await runSsh(host, remoteDirectoryCommand(requestedPath), { timeout: 15000, maxBuffer: 4 * 1024 * 1024 });
+        return json(res, 200, JSON.parse(stdout.trim().split(/\r?\n/).at(-1)));
+      } catch (error) {
+        const detail = String(error.stderr || '').trim();
+        if (/node.*(not found|not recognized|无法将|不是内部)/i.test(detail)) throw new Error('远程主机未找到 Node.js，请先安装 Node.js 并确保 SSH 登录后可以运行 node');
+        throw new Error(detail.slice(-1500) || '无法读取远程目录，请检查 SSH 连接和目录权限');
+      }
+    }
     if (url.pathname === '/api/hosts' && req.method === 'POST') {
       const body = await bodyOf(req);
-      const host = { id: crypto.randomUUID(), name: need(body, 'name', 100), hostname: need(body, 'hostname', 255), user: String(body.user || '').trim(), port: Number(body.port || 22), identityFile: String(body.identityFile || '').trim() };
-      sshTarget(host); state.hosts.push(host); save(); broadcast('state', publicState()); return json(res, 201, host);
+      const password = String(body.password ?? '');
+      if (password.length > 4096 || password.includes('\0')) throw new Error('SSH 登录密码无效');
+      const host = {
+        id: crypto.randomUUID(), name: need(body, 'name', 100), hostname: need(body, 'hostname', 255),
+        user: String(body.user || '').trim(), port: Number(body.port || 22),
+        identityFile: String(body.identityFile || '').trim(), authType: password ? 'password' : 'key',
+        ...(password ? { password } : {})
+      };
+      if (host.authType === 'password' && !host.user) throw new Error('使用密码登录时必须填写用户名');
+      sshTarget(host); state.hosts.push(host); save(); broadcast('state', publicState()); return json(res, 201, safeHost(host));
     }
     match = url.pathname.match(/^\/api\/hosts\/([^/]+)$/);
+    if (match && req.method === 'PATCH') {
+      const host = state.hosts.find(h => h.id === match[1]); if (!host) throw new Error('SSH 主机不存在');
+      const body = await bodyOf(req);
+      const password = String(body.password ?? '');
+      if (password.length > 4096 || password.includes('\0')) throw new Error('SSH 登录密码无效');
+      const updated = {
+        ...host,
+        name: need(body, 'name', 100), hostname: need(body, 'hostname', 255),
+        user: String(body.user || '').trim(), port: Number(body.port || 22),
+        identityFile: String(body.identityFile || '').trim()
+      };
+      if (password) { updated.password = password; updated.authType = 'password'; }
+      else if (body.clearPassword) { delete updated.password; updated.authType = 'key'; }
+      else updated.authType = updated.password ? 'password' : 'key';
+      if (updated.authType === 'password' && !updated.user) throw new Error('使用密码登录时必须填写用户名');
+      sshTarget(updated); if (!updated.password) delete host.password; Object.assign(host, updated); save(); broadcast('state', publicState()); return json(res, 200, safeHost(host));
+    }
     if (match && req.method === 'DELETE') {
       if (state.projects.some(p => p.hostId === match[1])) throw new Error('此主机仍有关联项目');
       state.hosts = state.hosts.filter(h => h.id !== match[1]); save(); broadcast('state', publicState()); return json(res, 200, { ok: true });
@@ -303,11 +366,7 @@ const server = http.createServer(async (req, res) => {
     match = url.pathname.match(/^\/api\/hosts\/([^/]+)\/test$/);
     if (match && req.method === 'POST') {
       const host = state.hosts.find(h => h.id === match[1]); if (!host) throw new Error('SSH 主机不存在');
-      const { destination, port } = sshTarget(host);
-      const args = ['-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8', '-p', String(port)];
-      if (host.identityFile) args.push('-i', host.identityFile);
-      args.push(destination, 'claude --version');
-      const result = await execFileAsync('ssh', args, { timeout: 12000 });
+      const result = await runSsh(host, 'claude --version', { timeout: 12000 });
       return json(res, 200, { version: result.stdout.trim() });
     }
     if (url.pathname === '/api/providers' && req.method === 'POST') return json(res, 201, addProvider(await bodyOf(req)));

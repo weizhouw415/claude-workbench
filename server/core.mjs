@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { isRemoteAbsolutePath, isWindowsPath, windowsProjectCommand } from './remote.mjs';
 
 export const providerEnvKeys = new Set([
   'ANTHROPIC_BASE_URL', 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN',
@@ -45,7 +46,39 @@ export function sshTarget(host) {
   return { destination: user ? `${user}@${hostname}` : hostname, port };
 }
 
-export function claudeInvocation(project, host, thread, provider, prompt) {
+export function safeHost(host) {
+  return {
+    id: host.id, name: host.name, hostname: host.hostname, user: host.user || '',
+    port: host.port || 22, identityFile: host.identityFile || '',
+    authType: host.authType === 'password' ? 'password' : 'key',
+    hasPassword: Boolean(host.password)
+  };
+}
+
+export function sshInvocation(host, command, askpassPath) {
+  const { destination, port } = sshTarget(host);
+  const passwordAuth = host.authType === 'password';
+  if (passwordAuth && !host.password) throw new Error('SSH 登录密码未配置');
+  const args = [
+    '-T', '-o', `BatchMode=${passwordAuth ? 'no' : 'yes'}`,
+    '-o', 'ConnectTimeout=8', '-p', String(port)
+  ];
+  if (passwordAuth) {
+    args.push('-o', 'PubkeyAuthentication=no', '-o', 'PasswordAuthentication=yes', '-o', 'KbdInteractiveAuthentication=yes', '-o', 'PreferredAuthentications=keyboard-interactive,password', '-o', 'NumberOfPasswordPrompts=1');
+  } else if (host.identityFile) {
+    args.push('-i', String(host.identityFile));
+  }
+  args.push(destination, command);
+  const env = passwordAuth ? {
+    ...process.env,
+    SSH_ASKPASS: askpassPath,
+    SSH_ASKPASS_REQUIRE: 'force',
+    CLAUDE_WORKBENCH_SSH_PASSWORD: host.password
+  } : process.env;
+  return { command: 'ssh', args, cwd: process.cwd(), env };
+}
+
+export function claudeInvocation(project, host, thread, provider, prompt, askpassPath) {
   const args = ['-p', '--output-format', 'stream-json', '--include-partial-messages', '--verbose'];
   if (thread.claudeSessionId) args.push('--resume', thread.claudeSessionId);
   else args.push('--session-id', thread.id);
@@ -56,14 +89,12 @@ export function claudeInvocation(project, host, thread, provider, prompt) {
     return { command: 'claude', args, cwd: path.resolve(project.path), env: { ...process.env, ...providerEnvironment(provider) }, input: prompt };
   }
   if (!host) throw new Error('SSH 主机不存在');
-  const { destination, port } = sshTarget(host);
   const remotePath = String(project.path || '').trim();
-  if (!remotePath.startsWith('/') || remotePath.includes('\0')) throw new Error('远程项目路径必须是绝对路径');
-  const command = `cd ${shellQuote(remotePath)} && claude ${args.map(shellQuote).join(' ')}`;
-  const sshArgs = ['-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8', '-p', String(port)];
-  if (host.identityFile) sshArgs.push('-i', String(host.identityFile));
-  sshArgs.push(destination, command);
-  return { command: 'ssh', args: sshArgs, cwd: process.cwd(), env: process.env, input: prompt };
+  if (!isRemoteAbsolutePath(remotePath)) throw new Error('远程项目路径必须是绝对路径');
+  const command = isWindowsPath(remotePath)
+    ? windowsProjectCommand(remotePath, 'claude', args)
+    : `cd ${shellQuote(remotePath)} && claude ${args.map(shellQuote).join(' ')}`;
+  return { ...sshInvocation(host, command, askpassPath), input: prompt };
 }
 
 export function ingestClaudeEvent(turn, event, stream) {
